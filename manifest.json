@@ -1,0 +1,14 @@
+{
+  "version": 0,
+  "requires": {
+    "cockpit": "246"
+  },
+  "content-security-policy": "style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'",
+  "menu": {
+    "dockerman": {
+      "label": "Docker 项目管理",
+      "path": "index.html",
+      "order": 110
+    }
+  }
+}
