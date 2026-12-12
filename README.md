@@ -66,6 +66,15 @@
 - 项目列表与概览统计并行发起；镜像体积列表缓存 60 秒；概览数据写入 sessionStorage，刷新页面时数字立即显示
 - 实测：远程服务器上首屏项目卡片约 1.2 秒出现，首屏 HTML 中不含任何 xterm 脚本
 
+**加载性能（v1.9.1）**
+
+- 两阶段渲染：`docker compose ls` 一返回就先画出卡片，服务数 / 镜像体积随后补齐；`docker info` 一到就先刷新概览数字，`docker stats`（约 1 秒）与磁盘统计后台补
+- `find` 与 `docker compose ls` 并行执行，不再串行
+- `docker images` 与逐项目的 `compose config` 并行跑
+- 项目列表、项目元信息、镜像体积写入 sessionStorage：刷新页面时卡片和数字瞬间出现，再静默校正
+- `docker stats` 与 `docker info` 同时发起（原先串行），CPU / 内存 / 网络沿用上一次的缓存值先显示，采样回来再覆盖
+- 实测（远程服务器冷启动、清空 sessionStorage）：项目卡片约 0.39 秒出现，概览统计约 1.57 秒全部补齐；v1.9.0 同期约 1.17 秒
+
 ---
 
 ## 安装
@@ -73,7 +82,7 @@
 ### 方式一：deb 包（推荐）
 
 ```bash
-sudo dpkg -i cockpit-dockerman_1.9.0_all.deb
+sudo dpkg -i cockpit-dockerman_1.9.1_all.deb
 sudo apt -f install   # 若提示缺少依赖
 ```
 
@@ -99,7 +108,7 @@ sudo bash install.sh uninstall [--purge]
 ### 自己重新打包
 
 ```bash
-bash build-deb.sh 1.9.0        # 输出 dist/cockpit-dockerman_1.9.0_all.deb
+bash build-deb.sh 1.9.1        # 输出 dist/cockpit-dockerman_1.9.1_all.deb
 ```
 
 版本号只有一个来源：`app.js` 顶部的 `APP_VERSION`。打包脚本会读取它，若与命令行参数不一致会给出提示，避免包里版本和界面显示对不上。

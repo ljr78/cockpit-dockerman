@@ -8,11 +8,13 @@
   /* ------------------------------------------------------------------
    * 常量与状态
    * ------------------------------------------------------------------ */
-  var APP_VERSION = '1.9.0';
+  var APP_VERSION = '1.9.1';
   var CONFIG_PATH = '/etc/dockerman/config.json';
   var DAEMON_JSON = '/etc/docker/daemon.json';
   var DEFAULT_CONFIG = { composeDir: '/docker', registryMirrors: [] };
   var FILE_ORDER = ['compose.yaml', 'compose.yml', 'docker-compose.yaml', 'docker-compose.yml'];
+
+  var perf = null;   // 首屏性能打点，init 时初始化
 
   var state = {
     config: { composeDir: '', registryMirrors: [] },
@@ -194,6 +196,10 @@
     var dir = (state.config.composeDir || '').trim().replace(/\/+$/, '');
     if (!dir) return [];
 
+    // compose ls 与 find 并行，省掉一次串行等待
+    var lsPromise = execSafe(['docker', 'compose', 'ls', '--all', '--format', 'json']);
+    lsPromise.catch(function () { /* 老版本 compose 无该子命令，稍后回退到 docker ps */ });
+
     var files = [];
     try {
       var out = await execSafe(['find', dir, '-maxdepth', '2', '-type', 'f', '(',
@@ -231,7 +237,7 @@
     var lsByName = {};
     var lsOk = false;
     try {
-      var lsOut = await execSafe(['docker', 'compose', 'ls', '--all', '--format', 'json']);
+      var lsOut = await lsPromise;
       parseJsonLoose(lsOut).forEach(function (it) {
         if (!it || !it.Name) return;
         lsByName[it.Name] = it;
@@ -294,7 +300,12 @@
     return last.indexOf(':') >= 0 ? v : v + ':latest';
   }
 
-  var imageSizeCache = { at: 0, map: null };
+  var imageSizeCache = { at: 0, map: (function () {
+    try {
+      var raw = sessionStorage.getItem('dockerman.images.cache');
+      return raw ? JSON.parse(raw) : null;
+    } catch (e) { return null; }
+  })() };
 
   async function loadImageSizes(force) {
     if (!force && imageSizeCache.map && Date.now() - imageSizeCache.at < 60000) {
@@ -313,6 +324,7 @@
       });
     } catch (e) { /* docker 未就绪 */ }
     imageSizeCache = { at: Date.now(), map: map };
+    writeMetaCache();
     return map;
   }
 
@@ -335,9 +347,51 @@
     } catch (e2) { return { services: 0, images: [] }; }
   }
 
+  var META_CACHE_KEY = 'dockerman.meta.cache';
+
+  function readMetaCache() {
+    try {
+      var raw = sessionStorage.getItem(META_CACHE_KEY);
+      if (raw) metaCache = JSON.parse(raw) || {};
+    } catch (e) { /* ignore */ }
+  }
+
+  function writeMetaCache() {
+    try {
+      sessionStorage.setItem(META_CACHE_KEY, JSON.stringify(metaCache));
+      sessionStorage.setItem('dockerman.images.cache', JSON.stringify(imageSizeCache.map || {}));
+    } catch (e) { /* ignore */ }
+  }
+
+  /* 用已缓存的元信息先把服务数 / 镜像体积填上，不等 docker */
+  function applyMeta(p) {
+    var c = metaCache[p.file] || { services: 0, images: [] };
+    p.services = c.services || 0;
+    var sizes = imageSizeCache.map || {};
+    var seen = [], bytes = 0, missing = false;
+    (c.images || []).forEach(function (im) {
+      var k = normImage(im);
+      if (!k || seen.indexOf(k) >= 0) return;
+      seen.push(k);
+      if (sizes[k] === undefined) missing = true;
+      else bytes += sizes[k];
+    });
+    // 没有镜像信息时退化为容器镜像
+    if (!seen.length && p.total) {
+      p.imageBytes = 0;
+      p.imageMissing = true;
+    } else {
+      p.imageBytes = bytes;
+      p.imageMissing = missing && bytes === 0;
+    }
+  }
+
+  function applyCachedMeta(list) {
+    list.forEach(function (p) { if (metaCache[p.file]) applyMeta(p); });
+  }
+
   async function enrichProjects(list) {
     if (!list.length) return list;
-    var sizes = await loadImageSizes();
 
     var queue = list.filter(function (p) {
       var c = metaCache[p.file];
@@ -352,28 +406,11 @@
         metaCache[p.file] = { mtime: p.mtime || 0, services: m.services, images: m.images };
       }
     }
-    await Promise.all([worker(), worker(), worker(), worker()]);
+    // docker images 与逐个项目 compose config 同时跑
+    await Promise.all([loadImageSizes(), worker(), worker(), worker(), worker()]);
 
-    list.forEach(function (p) {
-      var c = metaCache[p.file] || { services: 0, images: [] };
-      p.services = c.services || 0;
-      var seen = [], bytes = 0, missing = false;
-      (c.images || []).forEach(function (im) {
-        var k = normImage(im);
-        if (!k || seen.indexOf(k) >= 0) return;
-        seen.push(k);
-        if (sizes[k] === undefined) missing = true;
-        else bytes += sizes[k];
-      });
-      // 没有镜像信息时退化为容器镜像
-      if (!seen.length && p.total) {
-        p.imageBytes = 0;
-        p.imageMissing = true;
-      } else {
-        p.imageBytes = bytes;
-        p.imageMissing = missing && bytes === 0;
-      }
-    });
+    writeMetaCache();
+    list.forEach(applyMeta);
     return list;
   }
 
@@ -557,14 +594,27 @@
     var o = {
       projects: state.projects.length, running: 0,
       containers: 0, containersRunning: 0, images: prev.images || 0,
-      cpu: 0, memUsed: 0, memTotal: 0, ncpu: 0,
-      netRx: 0, netTx: 0, disk: prev.disk || 0,
+      cpu: prev.cpu || 0, memUsed: prev.memUsed || 0, memTotal: prev.memTotal || 0,
+      ncpu: prev.ncpu || 0, netRx: prev.netRx || 0, netTx: prev.netTx || 0,
+      disk: prev.disk || 0,
       ok: false
     };
 
-    var jobs = [];
+    // stats 与 info 同时发起，省掉串行等待
+    var statsP = execSafe(['docker', 'stats', '--no-stream', '--format', '{{json .}}']).then(function (out) {
+      var c = 0, m = 0, rx = 0, tx = 0;
+      parseJsonLoose(out).forEach(function (st) {
+        c += parseFloat(st.CPUPerc) || 0;
+        m += parseMem(st.MemUsage).used;
+        var net = parseIO(st.NetIO); rx += net[0]; tx += net[1];
+      });
+      o.cpu = c; o.memUsed = m; o.netRx = rx; o.netTx = tx;
+      state.overview = o; writeOvCache(o);
+      if (opts.onStage) opts.onStage();
+    }).catch(function () { /* 无运行容器时可能报错 */ });
 
-    jobs.push(execSafe(['docker', 'info', '--format', '{{json .}}']).then(function (txt) {
+    // 阶段一：docker info 很快，先让容器数 / 核数 / 总内存出来
+    var infoP = execSafe(['docker', 'info', '--format', '{{json .}}']).then(function (txt) {
       var info = JSON.parse(txt);
       o.ok = true;
       o.containers = info.Containers || 0;
@@ -572,15 +622,17 @@
       o.images = info.Images || 0;
       o.ncpu = info.NCPU || 0;
       o.memTotal = info.MemTotal || 0;
-    }).catch(function () { /* docker 未就绪 */ }));
+    }).catch(function () { /* docker 未就绪 */ });
 
-    jobs.push(execSafe(['docker', 'stats', '--no-stream', '--format', '{{json .}}']).then(function (out) {
-      parseJsonLoose(out).forEach(function (st) {
-        o.cpu += parseFloat(st.CPUPerc) || 0;
-        o.memUsed += parseMem(st.MemUsage).used;
-        var net = parseIO(st.NetIO); o.netRx += net[0]; o.netTx += net[1];
-      });
-    }).catch(function () { /* 无运行容器时可能报错 */ }));
+    await infoP;
+    o.projects = state.projects.length;
+    state.projects.forEach(function (p) { if (p.state === 'running') o.running++; });
+    state.overview = o;
+    writeOvCache(o);
+    if (opts.onStage) opts.onStage();
+
+    // 阶段二：stats（约 1 秒）与磁盘（可选）并行补齐
+    var jobs = [statsP];
 
     if (!opts.skipDisk) {
       jobs.push(execSafe(['docker', 'system', 'df', '--format', '{{json .}}']).then(function (dfOut) {
@@ -592,10 +644,12 @@
 
     await Promise.all(jobs);
 
-    o.projects = state.projects.length;
-    state.projects.forEach(function (p) { if (p.state === 'running') o.running++; });
     state.overview = o;
     writeOvCache(o);
+    if (window.__dmPerf && !window.__dmPerf.stats) {
+      window.__dmPerf.stats = Math.round(performance.now());
+      if (window.__dmPerf.sync) window.__dmPerf.sync();
+    }
     return o;
   }
 
@@ -773,15 +827,48 @@
   /* ------------------------------------------------------------------
    * 数据刷新
    * ------------------------------------------------------------------ */
+  var PROJ_CACHE_KEY = 'dockerman.projects.cache';
+
+  function readProjCache() {
+    try {
+      var raw = sessionStorage.getItem(PROJ_CACHE_KEY);
+      var arr = raw ? JSON.parse(raw) : null;
+      return Array.isArray(arr) ? arr : null;
+    } catch (e) { return null; }
+  }
+
+  function writeProjCache(list) {
+    try {
+      sessionStorage.setItem(PROJ_CACHE_KEY, JSON.stringify(list.map(function (p) {
+        return {
+          name: p.name, dir: p.dir, file: p.file, base: p.base, mtime: p.mtime,
+          state: p.state, running: p.running, total: p.total,
+          services: p.services, imageBytes: p.imageBytes, imageMissing: p.imageMissing
+        };
+      })));
+    } catch (e) { /* ignore */ }
+  }
+
   async function refreshProjects(silent) {
     if (state.busy) return;
     state.busy = true;
     try {
-      // 概览统计与项目列表并行，且首轮跳过最慢的 docker system df
-      var ovPromise = loadOverview({ skipDisk: true });
+      // 概览统计与项目列表并行；info 一到就先重绘一次，不等 stats
+      var ovPromise = loadOverview({
+        skipDisk: true,
+        onStage: function () { if (state.view === 'projects') renderProjects(); }
+      });
       state.projects = await listComposeProjects();
+      applyCachedMeta(state.projects);
+      if (state.view === 'projects') {
+        renderProjects();   // 先出卡片，服务数/体积随后补
+        if (perf && !perf.cards) { perf.cards = Math.round(performance.now()); perf.sync(); }
+      }
+      writeProjCache(state.projects);
       await Promise.all([enrichProjects(state.projects), ovPromise]);
       if (state.view === 'projects') renderProjects();
+      if (perf) { perf.meta = Math.round(performance.now()); perf.sync(); }
+      writeProjCache(state.projects);
       if (silent !== true) $('#topSub').textContent = (state.config.composeDir || '') + ' · 已刷新';
       // 后台补齐磁盘占用，不阻塞首屏；自动轮询最多每 60 秒跑一次 df
       var due = silent !== true || !state.lastDiskAt || Date.now() - state.lastDiskAt > 60000;
@@ -1547,7 +1634,7 @@
       if (!document.querySelector('link[data-xterm]')) {
         var css = document.createElement('link');
         css.rel = 'stylesheet';
-        css.href = 'vendor/xterm.css?v=190';
+        css.href = 'vendor/xterm.css?v=195';
         css.setAttribute('data-xterm', '1');
         document.head.appendChild(css);
       }
@@ -1558,8 +1645,8 @@
         el.onerror = function () { fail(new Error(src.split('/').pop() + ' 加载失败')); };
         document.head.appendChild(el);
       }
-      js('vendor/xterm.js?v=190', function () {
-        js('vendor/addon-fit.js?v=190', resolve, reject);
+      js('vendor/xterm.js?v=195', function () {
+        js('vendor/addon-fit.js?v=195', resolve, reject);
       }, reject);
     });
     xtermLoading.catch(function () { xtermLoading = null; });
@@ -2035,10 +2122,23 @@
   }
 
   async function init() {
+    perf = window.__dmPerf = { boot: Math.round(performance.now()) };
+    perf.sync = function () {   // 同时写到 DOM 属性，便于外部读取
+      try { document.documentElement.setAttribute('data-dm-perf', JSON.stringify(perf)); } catch (e) { /* ignore */ }
+      return perf;
+    };
+    perf.sync();
     applyVersion();
     bindEvents();
+    readMetaCache();
     state.overview = readOvCache();   // 上次的统计数据先顶上，界面不空等
     renderOverview();
+    var cachedProjects = readProjCache();  // 上次的项目列表先铺出来，再后台刷新
+    if (cachedProjects && cachedProjects.length) {
+      state.projects = cachedProjects;
+      applyCachedMeta(state.projects);
+      renderProjects();
+    }
     await loadConfig();
     renderSettings();
     await refreshProjects(true);
